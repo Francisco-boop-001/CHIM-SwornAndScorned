@@ -63,7 +63,8 @@ files of the same name in `server/`, with only the namespace changed to `SwornAn
   calls (`writtenEvidenceStatus()`, `enqueueWrittenEvidence()`) are not offered: the worker reads new letters every
   15 seconds by itself. The letter's playthrough scope is a number derived from the playthrough id, and its receipt and
   operation ids are derived from the document id, because CHIM playthrough ids are UUIDs and Sealed Fates sends no
-  receipt ids.
+  receipt ids. Sealed Fates hands over an NPC's newest 50 letters with no cursor, so when more than 50 wait for one
+  NPC, the older ones are never read.
 - **Dedicated Jev key, key encryption and `provision_key.php`.** Not needed: CHIM's connectors hold the keys.
 - **Lore overrides** hold up to 8,000 characters (the legacy file took 256 KiB), about 25 seeds.
 - **`NEVER_CLEAR_RELATIONSHIP_DATA` pause and the bounded foreground settle mode.** Not needed: ledger versions follow

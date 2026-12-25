@@ -26,8 +26,9 @@ final class EvaluateWorker implements WorkerInterface
     private const SCAN_LIMIT = 100;
     // Lore seeds are checked at most this often, in real seconds.
     private const LORE_INTERVAL_SECONDS = 60;
-    // Letters read per owner and run from Sealed Fates (its limit is 50).
-    private const LETTER_LIMIT = 20;
+    // Letters read per owner and run from Sealed Fates: its maximum. It sends the newest first with no cursor, so an
+    // owner with more untaken letters than this never gets the older ones.
+    private const LETTER_LIMIT = 50;
     // Sealed Fates, the optional producer of written evidence (plugin.json suggests).
     private const LETTERS_PLUGIN = 'chim-sealed-fates';
     private const GOLD_FORM_ID = 'Skyrim.esm|0000000F';
@@ -150,20 +151,28 @@ final class EvaluateWorker implements WorkerInterface
                     $speakers[$name][$spoken['speaker']] = true;
                 }
             }
+            // NPC name lookups and the Sealed Fates read happen here, outside the timeline lock, so the lock is held
+            // only for the plugin's own writes and save.loaded's rewind never waits long for it.
+            $newest = $mark ?? 0;
+            $lines = [];
+            foreach ($heard as $spoken) {
+                $newest = max($newest, (int) $spoken['eventId']);
+                if ($mark === null || $spoken['eventId'] <= $mark) {
+                    continue;
+                }
+                $line = $this->keepLine($ownerId, $ownerName, $ownerNames, $speakers, $spoken, $playthrough['player_name'], $narrator);
+                if ($line !== null) {
+                    $lines[] = $line;
+                }
+            }
+            $read = $letters === null ? [] : $this->readLetters($letters, $playthrough, $ownerId, $ownerName);
             // What was read before a load must not be written after it: a load in between skips this owner until the
             // next run, which reads again.
-            $this->store->unlessLoaded($pt, $revision, function () use ($pt, $ownerId, $ownerName, $ownerNames, $speakers, $heard, $mark, $letters, $playthrough, $narrator, $backend, &$queued): void {
-                $newest = $mark ?? 0;
-                foreach ($heard as $spoken) {
-                    $newest = max($newest, (int) $spoken['eventId']);
-                    if ($mark === null || $spoken['eventId'] <= $mark) {
-                        continue;
-                    }
-                    $this->keepLine($pt, $ownerId, $ownerName, $ownerNames, $speakers, $spoken, $playthrough['player_name'], $narrator);
+            $this->store->unlessLoaded($pt, $revision, function () use ($pt, $ownerId, $ownerName, $lines, $read, $newest, $backend, &$queued): void {
+                foreach ($lines as [$line, $counterpartKey, $counterpartName]) {
+                    $this->store->addLine($pt, $ownerId, $line, $counterpartKey, $counterpartName);
                 }
-                if ($letters !== null) {
-                    $this->keepLetters($letters, $playthrough, $ownerId, $ownerName);
-                }
+                $this->keepLetters($pt, $ownerId, $read);
                 $this->store->setMark($pt, $ownerId, $newest);
                 $queued += $this->queueSettled($pt, $ownerId, $ownerName, $backend);
             });
@@ -172,25 +181,26 @@ final class EvaluateWorker implements WorkerInterface
     }
 
     /**
-     * Store one line for this owner when it is between the owner and one counterpart.
+     * One line for this owner, with its counterpart key and name, when it is between the owner and one counterpart.
      *
      * The owner's own line counts toward the one it spoke to. Another speaker's line counts toward that speaker when
      * it was addressed to the owner or to nobody in particular. Narrator lines never count.
      *
      * @param array<string, true> $ownerNames lower-case names the owner goes by in these lines
      * @param array<string, array<int, true>> $speakers lower-case speaker name => character ids that spoke under it
+     * @return array{0: array, 1: string, 2: string}|null the line, the counterpart key and the counterpart name
      */
-    private function keepLine(string $pt, int $ownerId, string $ownerName, array $ownerNames, array $speakers, array $spoken, string $playerName, string $narrator): void
+    private function keepLine(int $ownerId, string $ownerName, array $ownerNames, array $speakers, array $spoken, string $playerName, string $narrator): ?array
     {
         $speakerName = trim((string) ($spoken['speakerName'] ?? ''));
         $listenerName = trim((string) ($spoken['listenerName'] ?? ''));
         $text = trim((string) $spoken['text']);
         if ($spoken['speaker'] === null || $speakerName === '' || $text === '' || mb_strtolower($speakerName) === $narrator) {
-            return;
+            return null;
         }
         if ($spoken['speaker'] === $ownerId) {
             if ($listenerName === '' || isset($ownerNames[mb_strtolower($listenerName)])) {
-                return;
+                return null;
             }
             $counterpartName = $listenerName;
             $spokeAs = $speakers[mb_strtolower($listenerName)] ?? [];
@@ -201,13 +211,13 @@ final class EvaluateWorker implements WorkerInterface
             };
         } else {
             if ($listenerName !== '' && !isset($ownerNames[mb_strtolower($listenerName)])) {
-                return;
+                return null;
             }
             $counterpartName = $speakerName;
             $counterpartKey = $spoken['speaker'] === CoreService::PLAYER ? 'player' : (is_int($spoken['speaker']) ? 'npc:' . $spoken['speaker'] : null);
         }
         if ($counterpartKey === null) {
-            return;
+            return null;
         }
         // The evaluator pairs lines by name (pairLinesWitnessedBy() in lib/witness.php), so every line of one pair
         // carries the CHIM names of the owner and the counterpart, whatever name the line itself used.
@@ -223,7 +233,7 @@ final class EvaluateWorker implements WorkerInterface
             'text' => $text,
             'localts' => time(),
         ];
-        $this->store->addLine($pt, $ownerId, $line, $counterpartKey, $counterpartName);
+        return [$line, $counterpartKey, $counterpartName];
     }
 
     /**
@@ -298,34 +308,50 @@ final class EvaluateWorker implements WorkerInterface
     }
 
     /**
-     * Store each letter the owner read as one written line toward its claimed sender, as CHIM (Legacy) read the
-     * written_evidence_v1 rows Sealed Fates wrote to eventlog. The line keeps the id of the letter_read event Sealed
-     * Fates records, so letters and speech stay in the order they happened. Each letter is taken once, as a line or
-     * refused, and a load before its reading forgets that, as CHIM (Legacy)'s scan cursor did.
+     * Read the letters the owner has not taken yet, each as one written line toward its claimed sender, as CHIM
+     * (Legacy) read the written_evidence_v1 rows Sealed Fates wrote to eventlog. The line keeps the id of the
+     * letter_read event Sealed Fates records, so letters and speech stay in the order they happened. A letter that is
+     * not evidence for this owner has line null and is taken as refused.
+     *
+     * @return list<array{event_id: int, gamets: int, line: ?array}>
      */
-    public function keepLetters(object $letters, array $playthrough, int $ownerId, string $ownerName): void
+    public function readLetters(object $letters, array $playthrough, int $ownerId, string $ownerName): array
     {
         try {
             $documents = $letters->forRecipient($ownerId, self::LETTER_LIMIT);
         } catch (\Throwable) {
             sasLog('written_source_unavailable', 'warning', ['owner_npc_id' => $ownerId]);
-            return;
+            return [];
         }
         $taken = $this->store->letterMarks($playthrough['id'], $ownerId);
+        $read = [];
         foreach (is_array($documents) ? $documents : [] as $document) {
             $eventId = is_array($document) ? ($document['event_id'] ?? null) : null;
             // A letter Sealed Fates has not recorded yet (no event id) comes back on a later run.
             if (!is_int($eventId) || $eventId < 1 || isset($taken[$eventId])) {
                 continue;
             }
-            $line = $this->letterLine($document, $playthrough, $ownerId, $ownerName);
             $exposed = is_int($document['exposed_gamets'] ?? null) ? $document['exposed_gamets'] : $this->store->now($playthrough['id']);
-            $this->store->markLetter($playthrough['id'], $ownerId, $eventId, $exposed, $line === null ? 'refused' : 'taken');
+            $read[] = ['event_id' => $eventId, 'gamets' => $exposed, 'line' => $this->letterLine($document, $playthrough, $ownerId, $ownerName)];
+        }
+        return $read;
+    }
+
+    /**
+     * Take each letter readLetters() returned once, as a line or refused; a load before its reading forgets that, as
+     * CHIM (Legacy)'s scan cursor did.
+     *
+     * @param list<array{event_id: int, gamets: int, line: ?array}> $read
+     */
+    public function keepLetters(string $pt, int $ownerId, array $read): void
+    {
+        foreach ($read as ['event_id' => $eventId, 'gamets' => $exposed, 'line' => $line]) {
+            $this->store->markLetter($pt, $ownerId, $eventId, $exposed, $line === null ? 'refused' : 'taken');
             if ($line === null) {
                 sasLog('written_source_finished', 'warning', ['owner_npc_id' => $ownerId, 'source_event_id' => $eventId, 'source_result' => 'abstained', 'reason' => 'written_source_invalid']);
                 continue;
             }
-            $this->store->addLine($playthrough['id'], $ownerId, $line, writtenActorKey($line['written']['claimed_sender']), $line['speaker']);
+            $this->store->addLine($pt, $ownerId, $line, writtenActorKey($line['written']['claimed_sender']), $line['speaker']);
         }
     }
 

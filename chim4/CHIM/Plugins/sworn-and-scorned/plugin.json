@@ -12,7 +12,7 @@
   "entry": "SwornAndScorned\\SwornAndScornedPlugin",
   "autoload": {"psr-4": {"SwornAndScorned\\": "src/"}},
 
-  "suggests": {"chim-sealed-fates": "^0.1.0-0"},
+  "suggests": {"chim-sealed-fates": "^0.1.0-dev"},
 
   "hooks": [
     "dialogue.context.sections",

@@ -5,13 +5,20 @@
 -- stamps did not always rise in the order versions were written. Cap each stamp at the playthrough's newest event
 -- (read only from core's table), then lower each one to the lowest stamp after it, so the newest version stays
 -- current and no stamp lies in the future. A load before a lowered stamp removes that version a little early.
+-- The newest event is read once per playthrough, on core's uuid column, so its (playthrough_id, gamets) index is used.
+WITH newest AS (
+    SELECT p.playthrough_id, (SELECT max(e.gamets) FROM core_context_event e WHERE e.playthrough_id = p.playthrough_id::uuid) AS gamets
+    FROM (
+        SELECT DISTINCT playthrough_id FROM ledgers
+        WHERE playthrough_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    ) AS p
+)
 UPDATE ledgers AS l SET gamets = m.gamets
 FROM (
     SELECT c.id, min(c.capped) OVER (PARTITION BY c.playthrough_id, c.owner_id ORDER BY c.id DESC) AS gamets
     FROM (
-        SELECT v.id, v.playthrough_id, v.owner_id,
-            LEAST(v.gamets, COALESCE((SELECT max(e.gamets) FROM core_context_event e WHERE e.playthrough_id::text = v.playthrough_id), v.gamets)) AS capped
-        FROM ledgers v
+        SELECT v.id, v.playthrough_id, v.owner_id, LEAST(v.gamets, COALESCE(n.gamets, v.gamets)) AS capped
+        FROM ledgers v LEFT JOIN newest n ON n.playthrough_id = v.playthrough_id
     ) AS c
 ) AS m
 WHERE m.id = l.id AND l.gamets <> m.gamets;
