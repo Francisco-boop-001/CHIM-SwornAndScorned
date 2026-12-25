@@ -1,0 +1,58 @@
+{
+  "$schema": "https://raw.githubusercontent.com/Dwemer-Dynamics/CHIM/dev/client/docs/plugins/plugin.schema.json",
+  "id": "sworn-and-scorned",
+  "name": "Sworn & Scorned",
+  "version": "0.1.12",
+  "description": "PRE-ALPHA: Persistent grievances and promises between NPCs and the player, judged in the background by a model and surfaced quietly in conversation. Opt-in.",
+  "authors": [{"name": "Francisco", "url": "https://github.com/Francisco-boop-001"}],
+  "homepage": "https://github.com/Francisco-boop-001/CHIM-SwornAndScorned",
+
+  "api": "^1.0",
+
+  "entry": "SwornAndScorned\\SwornAndScornedPlugin",
+  "autoload": {"psr-4": {"SwornAndScorned\\": "src/"}},
+
+  "hooks": [
+    "dialogue.context.sections",
+    "save.loaded",
+    "playthrough.deleted"
+  ],
+
+  "settings": {
+    "enabled": {
+      "type": "boolean",
+      "default": false,
+      "label": "Track Unfinished Business",
+      "description": "Judge what the NPCs of the cast hear and remind them of open grievances and promises. Choose the cast on the plugin page. Off by default.",
+      "group": "General"
+    },
+    "evaluator_connector": {
+      "type": "llm_connector",
+      "default": 0,
+      "label": "Evaluation Model",
+      "description": "The chat connector that judges conversations. Global uses the dialogue connector. Pick one that answers in JSON; every judged exchange is one or two calls.",
+      "group": "Evaluator"
+    },
+    "use_decision_model": {
+      "type": "boolean",
+      "default": false,
+      "label": "Use Decision Model (Experimental)",
+      "description": "Ask CHIM's decision model each question first, and fall back to the evaluation model when it is not set up. Takes many short calls per exchange.",
+      "group": "Evaluator"
+    },
+    "decision_connector": {
+      "type": "decision_connector",
+      "default": 0,
+      "label": "Decision Connector",
+      "description": "The decision connector to ask. Global uses the Decisions connector.",
+      "group": "Evaluator",
+      "visible_if": {"setting": "use_decision_model", "equals": true}
+    }
+  },
+
+  "workers": {
+    "evaluate": {"interval_seconds": 15}
+  },
+
+  "page": {"title": "Sworn & Scorned", "url": "web/index.php", "icon": "📜"}
+}

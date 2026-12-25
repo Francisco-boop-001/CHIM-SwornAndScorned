@@ -1,0 +1,10 @@
+/* Sworn & Scorned page styles. The page sits inside chim's page shell, so it styles only its own section. */
+.sworn-and-scorned .muted { color: var(--chim-text-muted, #a7adb8); }
+.sworn-and-scorned form.inline { display: inline-block; margin: 0 8px 8px 0; }
+.sworn-and-scorned .cast-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 4px 12px; max-height: 320px; overflow-y: auto; margin-bottom: 8px; }
+.sworn-and-scorned .owner { margin-bottom: 16px; }
+.sworn-and-scorned .issue { border-left: 3px solid var(--chim-accent, #c9a25a); padding: 4px 12px; margin-bottom: 8px; }
+.sworn-and-scorned .issue.closed { opacity: 0.7; border-left-color: var(--chim-text-muted, #a7adb8); }
+.sworn-and-scorned table { width: 100%; border-collapse: collapse; }
+.sworn-and-scorned th, .sworn-and-scorned td { padding: 4px 8px; text-align: left; vertical-align: top; }
+.sworn-and-scorned tr.warning td, .sworn-and-scorned tr.error td { color: var(--chim-warning, #e0a050); }
