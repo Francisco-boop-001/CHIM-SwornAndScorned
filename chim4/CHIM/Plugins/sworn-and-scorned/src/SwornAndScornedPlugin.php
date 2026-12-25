@@ -102,7 +102,8 @@ final class SwornAndScornedPlugin implements PluginInterface
             SURFACE_COOLDOWN_SECONDS,
             self::mentionedKeys($playerText, $candidates)
         );
-        if ($issue === null) {
+        // As in server/hook.php: a present counterpart whose name is gone (a deleted NPC) gets no note.
+        if ($issue === null || !isset($candidates[$issue['counterpart']])) {
             return [];
         }
         $store->notePacing($turn->playthroughId, $npcId, $issue, $now);
