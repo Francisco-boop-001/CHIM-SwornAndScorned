@@ -12,8 +12,11 @@
   "entry": "SwornAndScorned\\SwornAndScornedPlugin",
   "autoload": {"psr-4": {"SwornAndScorned\\": "src/"}},
 
+  "suggests": {"chim-sealed-fates": "^0.1.0-0"},
+
   "hooks": [
     "dialogue.context.sections",
+    "save.created",
     "save.loaded",
     "playthrough.deleted"
   ],
@@ -47,6 +50,14 @@
       "description": "The decision connector to ask. Global uses the Decisions connector.",
       "group": "Evaluator",
       "visible_if": {"setting": "use_decision_model", "equals": true}
+    },
+    "lore_overrides": {
+      "type": "text",
+      "default": "",
+      "max_length": 8000,
+      "label": "Lore Grudge Overrides",
+      "description": "Optional. A JSON document like assets/lore_grudges.json, {\"version\": 1, \"seeds\": [...]}. A seed with the id of a built-in one replaces it; new ids are added. Empty uses the built-in grudges only. An invalid document is ignored and logged.",
+      "group": "Lore"
     }
   },
 
@@ -54,5 +65,6 @@
     "evaluate": {"interval_seconds": 15}
   },
 
-  "page": {"title": "Sworn & Scorned", "url": "web/index.php", "icon": "📜"}
+  "page": {"title": "Sworn & Scorned", "url": "web/index.php", "icon": "📜"},
+  "npc_tab": {"title": "Sworn & Scorned", "url": "web/npc.php", "icon": "📜"}
 }

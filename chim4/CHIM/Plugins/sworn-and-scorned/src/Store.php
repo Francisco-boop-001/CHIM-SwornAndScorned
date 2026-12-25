@@ -1,10 +1,13 @@
 <?php
 
 /**
- * The plugin's own tables: ledgers, cast, read marks, waiting lines, jobs, pacing and save rewinds.
+ * The plugin's own tables: ledgers, affinity, cast, read marks, waiting lines, jobs, pacing and save rewinds.
  *
  * This replaces server/tables.php, server/store.php and the eventlog parts of server/queue.php of the CHIM (Legacy)
  * version. Ledgers live in plugin_sworn_and_scorned.ledgers instead of core_npc_master.plugin_extended_data.
+ *
+ * Every write that follows saves is stamped with now(), the moment CHIM's save-aware store would use, so a load
+ * removes exactly what was written after the loaded moment.
  */
 declare(strict_types=1);
 
@@ -20,6 +23,13 @@ final class Store
     private const KEEP_VERSIONS = 64;
     // A claimed job may run this long before another run may take it over.
     private const LEASE_SECONDS = 300;
+    // Judged lines kept per owner, so a load before their judgement can judge them again.
+    private const KEEP_JUDGED_LINES = 200;
+    // CHIM (Legacy) kept relationship affinity within this range.
+    private const AFFINITY_LIMIT = 100;
+
+    /** The stamp of the last version commit() wrote. */
+    public ?int $lastStamp = null;
 
     public function __construct(private readonly PluginContext $context)
     {
@@ -30,6 +40,16 @@ final class Store
         return $this->context->database()->table($name);
     }
 
+    /**
+     * The playthrough as lib/ names it in a letter: a number of at most 19 digits, as CHIM (Legacy) profile scopes
+     * were. CHIM playthrough ids are UUIDs, so the scope is the first 60 bits of the id's SHA-256, plus one so it never
+     * starts with 0. It is stable for a playthrough and differs between playthroughs.
+     */
+    public static function scope(string $playthroughId): string
+    {
+        return (string) (hexdec(substr(hash('sha256', $playthroughId), 0, 15)) + 1);
+    }
+
     /** The active playthrough with the player's name, or null before a save is loaded. */
     public function playthrough(): ?array
     {
@@ -38,6 +58,30 @@ final class Store
             return null;
         }
         return ['id' => (string) $playthrough['id'], 'gamets' => (int) $playthrough['gamets'], 'player_name' => (string) $this->context->core()->player()->summary()['name']];
+    }
+
+    /**
+     * The game time to stamp a write with: the newest of the last load and the newest event. After loading an older
+     * save this is that save's time, because the load cut the later events; core()->playthrough()['gamets'] still
+     * counts the newest save ever made, which may be later.
+     */
+    public function now(string $playthroughId): int
+    {
+        $row = $this->context->database()->fetchOne('SELECT floor_gamets FROM ' . $this->table('timeline') . ' WHERE playthrough_id = ?', [$playthroughId]);
+        $newest = $this->context->core()->events()->recent([], 1)[0]['gamets'] ?? 0;
+        return max((int) ($row['floor_gamets'] ?? 0), (int) $newest);
+    }
+
+    /**
+     * Take this playthrough's timeline lock until the transaction ends: shared for a write, exclusive for a save or a
+     * load, so a write lands wholly before or after the cut, as core's save-aware store does with core_timeline_control.
+     */
+    private function lockTimeline(string $playthroughId, bool $cut): void
+    {
+        $this->context->database()->fetchOne(
+            'SELECT 1 AS locked FROM (SELECT ' . ($cut ? 'pg_advisory_xact_lock' : 'pg_advisory_xact_lock_shared') . "(hashtext('sworn-and-scorned'), hashtext(?))) AS l",
+            [$playthroughId]
+        );
     }
 
     /** @return list<int> character ids of the cast in this playthrough */
@@ -68,19 +112,23 @@ final class Store
     public function ledger(string $playthroughId, int $ownerId): array
     {
         $row = $this->context->database()->fetchOne(
-            'SELECT ledger::text AS ledger FROM ' . $this->table('ledgers') . ' WHERE playthrough_id = ? AND owner_id = ? ORDER BY id DESC LIMIT 1',
+            'SELECT ledger::text AS ledger FROM ' . $this->table('ledgers') . ' WHERE playthrough_id = ? AND owner_id = ? ORDER BY gamets DESC, id DESC LIMIT 1',
             [$playthroughId, $ownerId]
         );
         $raw = $row === null ? null : json_decode((string) $row['ledger'], true, 512, JSON_THROW_ON_ERROR);
         return normalizeLedger($raw, $playthroughId);
     }
 
-    /** @return list<array{owner_id: int, ledger: array}> every owner with a ledger in this playthrough */
+    /**
+     * Every owner with a ledger in this playthrough. An owner whose stored ledger does not validate has ledger null.
+     *
+     * @return list<array{owner_id: int, ledger: ?array}>
+     */
     public function ledgers(string $playthroughId): array
     {
         $rows = $this->context->database()->fetchAll(
             'SELECT DISTINCT ON (owner_id) owner_id, ledger::text AS ledger FROM ' . $this->table('ledgers')
-                . ' WHERE playthrough_id = ? ORDER BY owner_id, id DESC',
+                . ' WHERE playthrough_id = ? ORDER BY owner_id, gamets DESC, id DESC',
             [$playthroughId]
         );
         $ledgers = [];
@@ -89,6 +137,7 @@ final class Store
                 $ledgers[] = ['owner_id' => (int) $row['owner_id'], 'ledger' => normalizeLedger(json_decode((string) $row['ledger'], true, 512, JSON_THROW_ON_ERROR), $playthroughId)];
             } catch (\Throwable) {
                 sasLog('lore_owner_invalid', 'warning', ['npc_id' => (int) $row['owner_id']]);
+                $ledgers[] = ['owner_id' => (int) $row['owner_id'], 'ledger' => null];
             }
         }
         return $ledgers;
@@ -97,16 +146,20 @@ final class Store
     /**
      * Lock the owner, apply $mutate to its fresh ledger and store the result as a new version.
      *
-     * $check runs under the lock before the mutation and returns null to go on or a status to stop with.
-     * Returns committed, or the status that stopped it.
+     * $check runs under the lock before the mutation and returns null to go on or a status to stop with. The version is
+     * stamped with now(), read under the timeline lock; $gamets overrides it only for probes. A nonzero affinity delta
+     * is added toward $counterpartKey, and the lines of job $judgedJob are marked judged at the stamp, in the same
+     * transaction. Returns committed, or the status that stopped it; lastStamp holds the stamp of a commit.
      *
      * @param callable(array $ledger): array{status: string, ledger: array} $mutate
      * @param (callable(): ?string)|null $check
      */
-    public function commit(string $playthroughId, int $ownerId, int $gamets, callable $mutate, ?callable $check = null): string
+    public function commit(string $playthroughId, int $ownerId, ?int $gamets, callable $mutate, ?callable $check = null, ?string $counterpartKey = null, ?int $judgedJob = null): string
     {
         $database = $this->context->database();
-        return $database->transactional(function () use ($database, $playthroughId, $ownerId, $gamets, $mutate, $check): string {
+        return $database->transactional(function () use ($database, $playthroughId, $ownerId, $gamets, $mutate, $check, $counterpartKey, $judgedJob): string {
+            $this->lockTimeline($playthroughId, false);
+            $gamets ??= $this->now($playthroughId);
             $database->execute('INSERT INTO ' . $this->table('owner_locks') . ' (playthrough_id, owner_id) VALUES (?, ?) ON CONFLICT DO NOTHING', [$playthroughId, $ownerId]);
             $database->fetchOne('SELECT owner_id FROM ' . $this->table('owner_locks') . ' WHERE playthrough_id = ? AND owner_id = ? FOR UPDATE', [$playthroughId, $ownerId]);
             if (($this->context->core()->playthrough()['id'] ?? null) !== $playthroughId) {
@@ -128,10 +181,21 @@ final class Store
                     . 'SELECT id FROM ' . $this->table('ledgers') . ' WHERE playthrough_id = ? AND owner_id = ? ORDER BY id DESC OFFSET ' . self::KEEP_VERSIONS . ' LIMIT 1)',
                 [$playthroughId, $ownerId, $playthroughId, $ownerId]
             );
-            if (($result['affinity_delta'] ?? 0) !== 0 || ($result['transitions'] ?? []) !== []) {
-                // CHIM has no affinity a plugin can change; the qualifying transitions are only logged.
-                sasLog('ledger_transitions', 'info', ['owner_npc_id' => $ownerId, 'transitions' => count($result['transitions'] ?? []), 'affinity_delta' => (int) ($result['affinity_delta'] ?? 0)]);
+            $delta = (int) ($result['affinity_delta'] ?? 0);
+            if ($delta !== 0 && $counterpartKey !== null) {
+                // CHIM has no affinity a plugin can change, so the plugin keeps its own (see affinity()).
+                $database->execute(
+                    'INSERT INTO ' . $this->table('affinity') . ' (playthrough_id, owner_id, counterpart_key, delta, transitions, gamets) VALUES (?, ?, ?, ?, ?, ?)',
+                    [$playthroughId, $ownerId, $counterpartKey, $delta, implode(' ', $result['transitions'] ?? []), $gamets]
+                );
             }
+            if ($judgedJob !== null) {
+                $database->execute('UPDATE ' . $this->table('lines') . ' SET judged_gamets = ? WHERE playthrough_id = ? AND owner_id = ? AND job_id = ?', [$gamets, $playthroughId, $ownerId, $judgedJob]);
+            }
+            if ($delta !== 0 || ($result['transitions'] ?? []) !== []) {
+                sasLog('ledger_transitions', 'info', ['owner_npc_id' => $ownerId, 'transitions' => count($result['transitions'] ?? []), 'affinity_delta' => $delta]);
+            }
+            $this->lastStamp = $gamets;
             return 'committed';
         });
     }
@@ -167,7 +231,7 @@ final class Store
     {
         $rows = $this->context->database()->fetchAll(
             'SELECT event_id, counterpart_key, counterpart_name, gamets, EXTRACT(EPOCH FROM now() - seen_at)::int AS age FROM ' . $this->table('lines')
-                . ' WHERE playthrough_id = ? AND owner_id = ? AND job_id IS NULL ORDER BY event_id',
+                . ' WHERE playthrough_id = ? AND owner_id = ? AND job_id IS NULL AND judged_gamets IS NULL ORDER BY event_id',
             [$playthroughId, $ownerId]
         );
         return array_map(static fn (array $row): array => [
@@ -242,8 +306,14 @@ final class Store
         return array_map(static fn (array $row): array => json_decode((string) $row['line'], true, 64, JSON_THROW_ON_ERROR), $rows);
     }
 
-    /** Record how a job ended: remove it, retry it later (maybe on the other backend) or keep it as failed. */
-    public function finishJob(array $job, array $result, bool $fallbackAvailable): void
+    /**
+     * Record how a job ended: remove it, retry it later (maybe on the other backend) or keep it as failed.
+     *
+     * $committed says the job wrote a ledger version. Its lines stay, marked judged by commit(), so a load before that
+     * version can judge them again; a line a load already reset waits again. A job whose version was written by an
+     * earlier, interrupted run (a replay) keeps its lines judged now. The lines of other finished jobs go.
+     */
+    public function finishJob(array $job, array $result, bool $fallbackAvailable, bool $committed = false): void
     {
         $database = $this->context->database();
         $jobs = $this->table('jobs');
@@ -252,8 +322,42 @@ final class Store
             return;
         }
         if (in_array($result['outcome'], ['done', 'stale'], true)) {
-            $database->transactional(function () use ($database, $jobs, $job): void {
-                $database->execute('DELETE FROM ' . $this->table('lines') . ' WHERE playthrough_id = ? AND owner_id = ? AND job_id = ?', [$job['playthrough_id'], $job['owner_npc_id'], $job['id']]);
+            $lines = $this->table('lines');
+            $database->transactional(function () use ($database, $jobs, $lines, $job, $result, $committed): void {
+                $this->lockTimeline($job['playthrough_id'], false);
+                $key = [$job['playthrough_id'], $job['owner_npc_id']];
+                $replay = $result['outcome'] === 'done' && $result['reason'] === 'replay';
+                if ($committed || $replay) {
+                    if ($replay) {
+                        // The version an interrupted run wrote holds these lines. Under the lock, check it still does (a
+                        // load may have removed it), and mark the lines judged at its stamp, keeping a mark commit() set.
+                        $current = $database->fetchOne(
+                            'SELECT gamets, ledger::text AS ledger FROM ' . $this->table('ledgers') . ' WHERE playthrough_id = ? AND owner_id = ? ORDER BY gamets DESC, id DESC LIMIT 1',
+                            $key
+                        );
+                        $held = false;
+                        if ($current !== null) {
+                            try {
+                                $ledger = normalizeLedger(json_decode((string) $current['ledger'], true, 512, JSON_THROW_ON_ERROR), $job['playthrough_id']);
+                                $held = isReplay($ledger, $job['event_ids']) || writtenSourceState($ledger, $this->jobLines($job)) === 'replay';
+                            } catch (\Throwable) {
+                            }
+                        }
+                        if ($held) {
+                            $database->execute("UPDATE {$lines} SET judged_gamets = COALESCE(judged_gamets, ?) WHERE playthrough_id = ? AND owner_id = ? AND job_id = ?", [(int) $current['gamets'], ...$key, $job['id']]);
+                        } else {
+                            $database->execute("UPDATE {$lines} SET judged_gamets = NULL WHERE playthrough_id = ? AND owner_id = ? AND job_id = ?", [...$key, $job['id']]);
+                        }
+                    }
+                    $database->execute("UPDATE {$lines} SET job_id = NULL WHERE playthrough_id = ? AND owner_id = ? AND job_id = ?", [...$key, $job['id']]);
+                    $database->execute(
+                        "DELETE FROM {$lines} WHERE playthrough_id = ? AND owner_id = ? AND judged_gamets IS NOT NULL AND event_id <= ("
+                            . "SELECT event_id FROM {$lines} WHERE playthrough_id = ? AND owner_id = ? AND judged_gamets IS NOT NULL ORDER BY event_id DESC OFFSET " . self::KEEP_JUDGED_LINES . ' LIMIT 1)',
+                        [...$key, ...$key]
+                    );
+                } else {
+                    $database->execute("DELETE FROM {$lines} WHERE playthrough_id = ? AND owner_id = ? AND job_id = ?", [...$key, $job['id']]);
+                }
                 $database->execute("DELETE FROM {$jobs} WHERE id = ?", [$job['id']]);
             });
             return;
@@ -300,6 +404,63 @@ final class Store
         ];
     }
 
+    /** @return array<int, true> event ids of the letters already taken for one owner */
+    public function letterMarks(string $playthroughId, int $ownerId): array
+    {
+        $marks = [];
+        foreach ($this->context->database()->fetchAll('SELECT event_id FROM ' . $this->table('letter_marks') . ' WHERE playthrough_id = ? AND owner_id = ?', [$playthroughId, $ownerId]) as $row) {
+            $marks[(int) $row['event_id']] = true;
+        }
+        return $marks;
+    }
+
+    /** Remember that a letter was taken, as a line or refused, so it is read once; a load before $gamets forgets it. */
+    public function markLetter(string $playthroughId, int $ownerId, int $eventId, int $gamets, string $result): void
+    {
+        $this->context->database()->execute(
+            'INSERT INTO ' . $this->table('letter_marks') . ' (playthrough_id, owner_id, event_id, gamets, result) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING',
+            [$playthroughId, $ownerId, $eventId, $gamets, $result]
+        );
+    }
+
+    /** @return array<int, array{pending: int, running: int, failed: int}> job counts of each owner that has jobs */
+    public function jobCountsByOwner(string $playthroughId): array
+    {
+        $counts = [];
+        foreach ($this->context->database()->fetchAll(
+            "SELECT owner_id, count(*) FILTER (WHERE status = 'pending') AS pending, count(*) FILTER (WHERE status = 'running') AS running,"
+                . " count(*) FILTER (WHERE status = 'failed') AS failed FROM " . $this->table('jobs') . ' WHERE playthrough_id = ? GROUP BY owner_id',
+            [$playthroughId]
+        ) as $row) {
+            $counts[(int) $row['owner_id']] = ['pending' => (int) $row['pending'], 'running' => (int) $row['running'], 'failed' => (int) $row['failed']];
+        }
+        return $counts;
+    }
+
+    /**
+     * The affinity of one owner, or of every owner, toward each counterpart it changed for: the running sum of its
+     * changes in game-time order, kept within -100..100 at every step as CHIM (Legacy) kept relationship affinity.
+     *
+     * @return array<int, array<string, array{value: int, changes: int}>> owner id => counterpart key => affinity
+     */
+    public function affinity(string $playthroughId, ?int $ownerId = null): array
+    {
+        $sql = 'SELECT owner_id, counterpart_key, delta FROM ' . $this->table('affinity') . ' WHERE playthrough_id = ?';
+        $parameters = [$playthroughId];
+        if ($ownerId !== null) {
+            $sql .= ' AND owner_id = ?';
+            $parameters[] = $ownerId;
+        }
+        $affinity = [];
+        foreach ($this->context->database()->fetchAll($sql . ' ORDER BY gamets, id', $parameters) as $row) {
+            $entry = $affinity[(int) $row['owner_id']][(string) $row['counterpart_key']] ?? ['value' => 0, 'changes' => 0];
+            $entry['value'] = max(-self::AFFINITY_LIMIT, min(self::AFFINITY_LIMIT, $entry['value'] + (int) $row['delta']));
+            ++$entry['changes'];
+            $affinity[(int) $row['owner_id']][(string) $row['counterpart_key']] = $entry;
+        }
+        return $affinity;
+    }
+
     /** @return array<string, array{at: int, evidence_count: int, evidence_ref: string}> pacing of one owner by issue id */
     public function pacing(string $playthroughId, int $ownerId): array
     {
@@ -319,20 +480,59 @@ final class Store
         );
     }
 
-    /** Remove what a loaded save made untrue: ledger versions, lines and jobs after the loaded moment. */
-    public function rewind(string $playthroughId, int $gamets): void
+    /**
+     * Cut what a save or load left behind: ledger versions, affinity changes, letter marks, lines and jobs after its
+     * moment, as core cuts its save-aware store on both. Lines from before it whose judgement was written after it wait
+     * again, so they are judged anew. A load also forgets the reminder pacing and moves the stamp floor; a save does neither.
+     */
+    public function rewind(string $playthroughId, int $gamets, bool $load = true): void
     {
         $database = $this->context->database();
-        $database->transactional(function () use ($database, $playthroughId, $gamets): void {
+        $database->transactional(function () use ($database, $playthroughId, $gamets, $load): void {
+            $this->lockTimeline($playthroughId, true);
             $database->execute('DELETE FROM ' . $this->table('ledgers') . ' WHERE playthrough_id = ? AND gamets > ?', [$playthroughId, $gamets]);
+            $database->execute('DELETE FROM ' . $this->table('letter_marks') . ' WHERE playthrough_id = ? AND gamets > ?', [$playthroughId, $gamets]);
+            $database->execute('DELETE FROM ' . $this->table('affinity') . ' WHERE playthrough_id = ? AND gamets > ?', [$playthroughId, $gamets]);
             $database->execute('DELETE FROM ' . $this->table('lines') . ' WHERE playthrough_id = ? AND gamets > ?', [$playthroughId, $gamets]);
+            $database->execute('UPDATE ' . $this->table('lines') . ' SET judged_gamets = NULL WHERE playthrough_id = ? AND judged_gamets > ?', [$playthroughId, $gamets]);
             $database->execute('DELETE FROM ' . $this->table('jobs') . ' WHERE playthrough_id = ? AND gamets > ?', [$playthroughId, $gamets]);
             // Earlier lines of a removed job wait again for a new one.
             $database->execute(
                 'UPDATE ' . $this->table('lines') . ' SET job_id = NULL WHERE playthrough_id = ? AND job_id IS NOT NULL AND job_id NOT IN (SELECT id FROM ' . $this->table('jobs') . ')',
                 [$playthroughId]
             );
-            $database->execute('DELETE FROM ' . $this->table('pacing') . ' WHERE playthrough_id = ?', [$playthroughId]);
+            if ($load) {
+                // Only a load moves the floor. A new game's save.created may still carry the previous game's time, so
+                // core takes no save point from it; a save's own cut never needs a floor, since saves follow the clock.
+                $database->execute('DELETE FROM ' . $this->table('pacing') . ' WHERE playthrough_id = ?', [$playthroughId]);
+                $database->execute(
+                    'INSERT INTO ' . $this->table('timeline') . ' AS t (playthrough_id, floor_gamets, revision) VALUES (?, ?, 1)'
+                        . ' ON CONFLICT (playthrough_id) DO UPDATE SET floor_gamets = EXCLUDED.floor_gamets, revision = t.revision + 1',
+                    [$playthroughId, $gamets]
+                );
+            }
+        });
+    }
+
+    /** How many loads this playthrough has seen; scan() checks it did not change while it read. */
+    public function revision(string $playthroughId): int
+    {
+        return (int) ($this->context->database()->fetchOne('SELECT revision FROM ' . $this->table('timeline') . ' WHERE playthrough_id = ?', [$playthroughId])['revision'] ?? 0);
+    }
+
+    /**
+     * Run $writes under the shared timeline lock, but only when no load happened since $revision was read, so what was
+     * read before a load is never written after it. Returns whether the writes ran.
+     */
+    public function unlessLoaded(string $playthroughId, int $revision, callable $writes): bool
+    {
+        return $this->context->database()->transactional(function () use ($playthroughId, $revision, $writes): bool {
+            $this->lockTimeline($playthroughId, false);
+            if ($this->revision($playthroughId) !== $revision) {
+                return false;
+            }
+            $writes();
+            return true;
         });
     }
 
@@ -341,7 +541,7 @@ final class Store
     {
         $database = $this->context->database();
         $database->transactional(function () use ($database, $playthroughId): void {
-            foreach (['ledgers', 'owner_locks', 'cast_members', 'marks', 'lines', 'jobs', 'pacing'] as $table) {
+            foreach (['ledgers', 'affinity', 'owner_locks', 'cast_members', 'marks', 'letter_marks', 'lines', 'jobs', 'pacing', 'timeline'] as $table) {
                 $database->execute('DELETE FROM ' . $this->table($table) . ' WHERE playthrough_id = ?', [$playthroughId]);
             }
         });

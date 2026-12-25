@@ -55,7 +55,7 @@ if ($web->method() === 'POST') {
     } elseif (in_array($action, ['mute', 'unmute', 'dismiss'], true)) {
         $ownerId = (int) ($_POST['owner_id'] ?? 0);
         $issueId = (string) ($_POST['issue_id'] ?? '');
-        $status = $store->commit($playthrough['id'], $ownerId, $playthrough['gamets'], static function (array $ledger) use ($action, $issueId): array {
+        $status = $store->commit($playthrough['id'], $ownerId, null, static function (array $ledger) use ($action, $issueId): array {
             foreach ($ledger['issues'] as $index => $issue) {
                 if ($issue['id'] !== $issueId) {
                     continue;
@@ -95,9 +95,22 @@ foreach ($npcs as $npc) {
     $names[(int) $npc['characterId']] = (string) $npc['name'];
 }
 $ledgers = $playthrough === null ? [] : $store->ledgers($playthrough['id']);
+$evaluations = $playthrough === null ? [] : $store->jobCountsByOwner($playthrough['id']);
+$affinity = $playthrough === null ? [] : $store->affinity($playthrough['id']);
 $activity = $store->activity(50);
 $hidden = static fn () => '<input type="hidden" name="token" value="' . $h($token) . '"><input type="hidden" name="playthrough" value="' . $h($playthrough['id'] ?? '') . '">';
 $wantsLabel = ['explanation' => 'An explanation', 'apology' => 'An apology', 'restitution' => 'Amends', 'keep_promise' => 'The promise kept', 'thanks' => 'To give thanks', 'unknown' => 'Unclear'];
+$nameOf = static fn (string $key): string => SwornAndScornedPlugin::counterpartName($key, $playthrough['player_name'] ?? '', $names) ?? $key;
+// The source line of a quote: who said or claims to have written it, and the event it came from.
+$source = static fn (array $source): string => (isset($source['written']) ? 'Claimed sender ' : 'Stated by ') . $source['speaker'] . ' · Source: ' . $source['ref'];
+// A letter behind the evidence, as server/page_view.php showed it. Sealed Fates' receipt ids are derived here.
+$letter = static function (array $written) use ($h): string {
+    $items = array_map(static fn (array $item): string => $item['quantity'] . ' ' . $item['form_id'], $written['attachments']);
+    return '<li>Letter · Claimed sender ' . $h($written['claimed_sender']['name']) . ' · Recipient ' . $h($written['recipient']['name'])
+        . ' · Exposure ' . $h($written['receipt']['exposure']) . ' · Document ' . $h($written['document_id'])
+        . ' · Confirmed received: ' . $h($items === [] ? 'none' : implode(', ', $items))
+        . '. Authorship, payer and body claims are not independently confirmed.</li>';
+};
 ?>
 <link rel="stylesheet" href="<?= $h($web->baseUrl) ?>style.css">
 <section class="sworn-and-scorned">
@@ -140,40 +153,77 @@ $wantsLabel = ['explanation' => 'An explanation', 'apology' => 'An apology', 're
         <h2>Journal</h2>
         <p><a href="<?= $h($web->baseUrl . ($director ? '' : '?director=1')) ?>"><?= $director ? 'Hide Director View' : 'Director View' ?></a>
             <span class="muted">Director View shows the recorded details and what each NPC wants.</span></p>
-        <?php if ($ledgers === [] || array_sum(array_map(static fn (array $entry): int => count($entry['ledger']['issues']), $ledgers)) === 0): ?>
-            <p class="muted">The ledger is empty. Director View reveals recorded issues; it does not invent any.</p>
+        <?php if (!array_filter($ledgers, static fn (array $entry): bool => $entry['ledger'] === null || $entry['ledger']['issues'] !== [])): ?>
+            <p class="muted">No recorded issues to reveal yet. Turn on tracking and save a cast; issues appear after relevant conversations are evaluated. Director View reveals recorded issues; it does not invent any.</p>
         <?php endif; ?>
+        <?php
+        // Cast members whose first evaluations still wait have no ledger yet; they get a card with the count only.
+        foreach (array_diff_key($evaluations, array_flip(array_column($ledgers, 'owner_id'))) as $ownerId => $counts) {
+            $ledgers[] = ['owner_id' => $ownerId, 'ledger' => ['issues' => []]];
+        }
+        ?>
         <?php foreach ($ledgers as $entry): ?>
-            <?php if ($entry['ledger']['issues'] === []) { continue; } ?>
+            <?php $waiting = $evaluations[$entry['owner_id']]['pending'] ?? 0; ?>
+            <?php if ($entry['ledger'] !== null && $entry['ledger']['issues'] === [] && $waiting === 0) { continue; } ?>
             <article class="owner">
                 <h3><?= $h($names[$entry['owner_id']] ?? ('NPC ' . $entry['owner_id'])) ?></h3>
+                <?php if ($waiting > 0): ?><p class="muted"><?= (int) $waiting ?> evaluation<?= $waiting === 1 ? '' : 's' ?> waiting</p><?php endif; ?>
+                <?php if ($entry['ledger'] === null): ?>
+                    <p class="muted" role="status">Issue data unavailable because the saved ledger is invalid.</p>
+                    </article>
+                    <?php continue; ?>
+                <?php endif; ?>
+                <?php $count = count($entry['ledger']['issues']); ?>
+                <p class="muted"><?= $count ?> tracked issue<?= $count === 1 ? '' : 's' ?>
+                    <?php foreach ($affinity[$entry['owner_id']] ?? [] as $key => $feeling): ?>
+                        · <?= $h($nameOf($key)) ?>: <?= $h(SwornAndScornedPlugin::affinityWord($feeling['value'])) ?> (<?= $h(sprintf('%+d', $feeling['value'])) ?>)
+                    <?php endforeach; ?>
+                </p>
                 <?php foreach ($entry['ledger']['issues'] as $issue): ?>
                     <?php
-                    $counterpart = SwornAndScornedPlugin::counterpartName($context, $issue['counterpart'], $playthrough['player_name']) ?? $issue['counterpart'];
+                    $counterpart = $nameOf($issue['counterpart']);
                     $summary = match (true) {
                         $issue['kind'] === 'grievance' => 'Grievance against ' . $counterpart,
                         $issue['direction'] === 'owed_by_me' => 'Promised ' . $counterpart,
                         default => $counterpart . ' promised',
                     };
+                    $substance = $issue['substance'] ?? null;
+                    $matter = is_array($substance) ? ($substance['matter'] ?? null) : null;
+                    $settlement = is_array($substance) ? ($substance['settlement'] ?? null) : null;
                     ?>
                     <div class="issue<?= isOpen($issue) ? '' : ' closed' ?>">
                         <p><strong><?= $h($summary) ?></strong> · <?= $h($issue['status']) ?><?= $issue['dismissed'] ? ' · dismissed' : '' ?><?= $issue['muted'] ? ' · muted' : '' ?><?= $issue['origin'] === 'lore' ? ' · lore' : '' ?></p>
                         <details<?= $director ? ' open' : '' ?>>
-                            <summary>Evidence</summary>
-                            <?php if ($director): ?>
-                                <p>Wants: <?= $h($wantsLabel[$issue['wants']] ?? $issue['wants']) ?> · Trajectory: <?= $h($issue['trajectory']) ?><?= $issue['strength'] !== null ? ' · Commitment: ' . $h($issue['strength'] === 'will' ? 'Will' : 'Will try') : '' ?></p>
-                                <?php if (is_array($issue['substance']['matter'] ?? null)): ?>
-                                    <p>Matter: <q><?= $h($issue['substance']['matter']['text']) ?></q> (<?= $h($issue['substance']['matter']['speaker']) ?>)</p>
-                                    <p>Settlement: <?= $h(match ($issue['substance']['settlement']['mode']) {
-                                        'explicit' => $issue['substance']['settlement']['source']['text'],
-                                        'complete_obligation' => 'Completion of the stated obligation',
-                                        default => 'unknown',
-                                    }) ?></p>
-                                <?php endif; ?>
+                            <summary>Issue Details</summary>
+                            <p>Wants: <?= $h($wantsLabel[$issue['wants']] ?? $issue['wants']) ?> · Trajectory: <?= $h($issue['trajectory']) ?></p>
+                            <?php if ($issue['kind'] === 'promise'): ?>
+                                <p><?= $h($issue['direction'] === 'owed_by_me' ? 'Owes ' . $counterpart : 'Owed by ' . $counterpart) ?>
+                                    · Commitment: <?= $h(match ($issue['strength']) { 'will' => 'Will', 'will_try' => 'Will try', default => 'Unknown' }) ?></p>
                             <?php endif; ?>
+                            <p>Interpreted nature: <?= $h((string) ($substance['nature'] ?? 'unknown')) ?></p>
+                            <p>Matter: <?= is_array($matter) ? '<q>' . $h($matter['text']) . '</q>' : 'unknown' ?></p>
+                            <?php if (is_array($matter)): ?><p class="muted"><?= $h($source($matter)) ?></p><?php endif; ?>
+                            <p>Settlement: <?= $h(match ($settlement['mode'] ?? 'unknown') {
+                                'explicit' => $settlement['source']['text'],
+                                'complete_obligation' => 'Completion of the stated obligation (supported expectation)',
+                                default => 'unknown',
+                            }) ?></p>
+                            <?php if (($settlement['mode'] ?? null) === 'explicit'): ?><p class="muted"><?= $h($source($settlement['source'])) ?></p><?php endif; ?>
+                            <?php if (!empty($substance['context'])): ?>
+                                <p>Originating exchange (supporting evidence; may include other matters):</p>
+                                <ul>
+                                    <?php foreach ($substance['context'] as $line): ?>
+                                        <li><?= isset($line['written']) ? 'Claimed sender ' : '' ?><?= $h($line['speaker']) ?>: <q><?= $h($line['text']) ?></q> <span class="muted">Source: <?= $h($line['ref']) ?></span></li>
+                                    <?php endforeach; ?>
+                                </ul>
+                            <?php endif; ?>
+                            <p>Evidence:</p>
                             <ul>
                                 <?php foreach ($issue['evidence'] as $evidence): ?>
-                                    <li><?= $h($evidence['speaker']) ?>: <q><?= $h($evidence['quote']) ?></q> <span class="muted"><?= $h($evidence['label']) ?></span></li>
+                                    <?php if (isset($evidence['written'])): ?><?= $letter($evidence['written']) ?><?php endif; ?>
+                                    <li><?= $h($evidence['speaker']) ?>: <q><?= $h($evidence['quote']) ?></q>
+                                        <span class="muted"><?= $h(implode(' · ', array_filter([(string) $evidence['label'], (string) ($evidence['backend'] ?? '')], static fn (string $part): bool => $part !== ''))) ?>
+                                            · Source: <?= $h((string) ($evidence['ref'] ?? 'unknown')) ?><?= is_int($evidence['p'] ?? null) || is_float($evidence['p'] ?? null) ? ' · ' . $h((string) $evidence['p']) : '' ?></span></li>
                                 <?php endforeach; ?>
                             </ul>
                         </details>
