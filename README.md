@@ -45,6 +45,15 @@ Skyrim has one courier, and he is alarmingly good at finding you. Naturally, I l
 
 It does not set Skyrim relationship ranks, complete quests, transfer items, or guarantee a confrontation. It judges conversation evidence; it is not secretly watching your inventory with a little accountant's visor.
 
+## CHIM: an optional second version
+
+**Using the new [CHIM](https://github.com/Dwemer-Dynamics/CHIM) (4.0.0 Beta)? A port lives in [`chim4/`](chim4/CHIM/Plugins/sworn-and-scorned/README.md).** Everything below is for CHIM (Legacy) and is unchanged. The ledger moved house; the llama came along.
+
+- **CHIM:** no release ships the CHIM version yet. Download this repository (**Code > Download ZIP**) and install its `chim4/` folder contents as one MO2 or Vortex mod, so the game sees `Data/CHIM/Plugins/sworn-and-scorned/`. CHIM uploads and enables it when the game connects. Turn on **Track Unfinished Business** in **CHIM menu > Plugins** or on **Server Plugins**, then pick the cast on the plugin page.
+- **CHIM (Legacy):** use the MO2 ZIP and the setup below, as before.
+
+The CHIM version keeps affinity inside the plugin (CHIM has none a plugin can change) and reads letters only through the CHIM version of Sealed Fates. [What is ported and what is not](chim4/CHIM/Plugins/sworn-and-scorned/README.md#not-ported-yet-or-different).
+
 ## Install with MO2: download one file
 
 **MO2 users only need [sworn_and_scorned-0.1.12-mo2.zip](https://github.com/Francisco-boop-001/CHIM-SwornAndScorned/releases/download/sworn_and_scorned-v0.1.12/sworn_and_scorned-0.1.12-mo2.zip).** Install it like a regular mod. The DWPkg is already inside; you do not download another package, put the DWPkg inside the ZIP, or extract PHP files into Skyrim's Data folder. The llama brought three containers, not three dependencies.
