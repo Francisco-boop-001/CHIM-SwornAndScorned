@@ -49,7 +49,7 @@ It does not set Skyrim relationship ranks, complete quests, transfer items, or g
 
 **Using the new [CHIM](https://github.com/Dwemer-Dynamics/CHIM) (4.0.0 Beta)? A port lives in [`chim4/`](chim4/CHIM/Plugins/sworn-and-scorned/README.md).** Everything below is for CHIM (Legacy) and is unchanged. The ledger moved house; the llama came along.
 
-- **CHIM:** install the `chim4/` folder contents as one MO2 or Vortex mod, so the game sees `Data/CHIM/Plugins/sworn-and-scorned/`. CHIM uploads and enables it when the game connects. Turn on **Track Unfinished Business** in **CHIM menu > Plugins** or on **Server Plugins**, then pick the cast on the plugin page.
+- **CHIM:** no release ships the CHIM version yet. Download this repository (**Code > Download ZIP**) and install its `chim4/` folder contents as one MO2 or Vortex mod, so the game sees `Data/CHIM/Plugins/sworn-and-scorned/`. CHIM uploads and enables it when the game connects. Turn on **Track Unfinished Business** in **CHIM menu > Plugins** or on **Server Plugins**, then pick the cast on the plugin page.
 - **CHIM (Legacy):** use the MO2 ZIP and the setup below, as before.
 
 The CHIM version keeps affinity inside the plugin (CHIM has none a plugin can change) and reads letters only through the CHIM version of Sealed Fates. [What is ported and what is not](chim4/CHIM/Plugins/sworn-and-scorned/README.md#not-ported-yet-or-different).

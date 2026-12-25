@@ -89,6 +89,15 @@ if ($playthrough !== null) {
             break;
         }
     }
+    // Save Cast replaces the whole cast with the ticked boxes, so every cast member is listed, even one past the cap.
+    $listed = array_flip(array_map(static fn (array $npc): int => (int) $npc['characterId'], $npcs));
+    foreach ($cast as $castId) {
+        $npc = isset($listed[$castId]) ? null : $context->core()->npcs()->get($castId);
+        if ($npc !== null) {
+            $npcs[] = ['characterId' => $castId, 'name' => (string) $npc['name']];
+        }
+    }
+    usort($npcs, static fn (array $a, array $b): int => [mb_strtolower((string) $a['name']), (int) $a['characterId']] <=> [mb_strtolower((string) $b['name']), (int) $b['characterId']]);
 }
 $names = [];
 foreach ($npcs as $npc) {

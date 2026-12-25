@@ -286,6 +286,13 @@ final class EvaluateWorker implements WorkerInterface
                 break;
             }
         }
+        // A cast member past the paging cap is read by id, so the page and the worker track the same cast.
+        foreach (array_diff_key($cast, $names) as $castId => $unused) {
+            $npc = $this->context->core()->npcs()->get($castId);
+            if ($npc !== null) {
+                $names[$castId] = (string) $npc['name'];
+            }
+        }
         return $names;
     }
 

@@ -8,8 +8,10 @@ background and adds at most one short reminder to an NPC's prompt. The llama's l
 
 ## Install for CHIM
 
-1. Install the repository's `chim4/` folder contents as one MO2 or Vortex mod, so the game sees
-   `Data/CHIM/Plugins/sworn-and-scorned/`. There is no ESP, Papyrus or SKSE part.
+1. No release ships the CHIM version yet, so the release ZIPs are CHIM (Legacy) only. Download this repository
+   (**Code > Download ZIP**) and install its `chim4/` folder contents as one MO2 or Vortex mod, so the game sees
+   `Data/CHIM/Plugins/sworn-and-scorned/`. There is no ESP, Papyrus or SKSE part. Until a release ships the CHIM
+   version, Server Plugins may offer the latest CHIM (Legacy) release as an update; do not install it on CHIM.
 2. Start Skyrim with CHIM. CHIM uploads the plugin to the CHIM server and turns it on when the game connects.
 3. Open **CHIM menu > Plugins** in game, or **Settings > Tools > Server Plugins** on the server, and turn on
    **Track Unfinished Business**. It starts off.
